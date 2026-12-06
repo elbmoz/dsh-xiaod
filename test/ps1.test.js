@@ -7,14 +7,14 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-const script = fileURLToPath(new URL('../scripts/xiaod.ps1', import.meta.url))
+const script = fileURLToPath(new URL('../scripts/xiaod-bridge.ps1', import.meta.url))
 
-test('xiaod.ps1 保持 UTF-8 BOM', () => {
+test('xiaod-bridge.ps1 保持 UTF-8 BOM', () => {
   const bytes = readFileSync(script)
   assert.deepEqual([...bytes.subarray(0, 3)], [0xef, 0xbb, 0xbf])
 })
 
-test('xiaod.ps1 能被 Windows PowerShell 解析', { skip: process.platform !== 'win32' }, () => {
+test('xiaod-bridge.ps1 能被 Windows PowerShell 解析', { skip: process.platform !== 'win32' }, () => {
   const literal = `'${script.replace(/'/g, "''")}'`
   const command = [
     '$errors = $null; $tokens = $null;',
