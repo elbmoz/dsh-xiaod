@@ -1,23 +1,27 @@
-# 小D v1 bundle patch — defaults; runtime overrides persist to $DSH_HOME/xiaod.config.json
-plugins:
-  - id: xiaod
-    name: dsh-xiaod
-    config:
-      wakeWord: 小D
-      autoStart: false
-      speakReplies: true
-      requireConfirm: true
-      # voice: edge TTS by default, SAPI only as fallback; ASR via a local
-      # sherpa-onnx sidecar (http) or an external command — see README.
-      ttsProvider: edge
-      asrProvider: http
-      asrHttp:
-        url: ""
-      edgeTts:
-        command: edge-tts
-        voice: zh-CN-XiaoxiaoNeural
-      aliases:
-        记事本: notepad
-        微信: WeChat
-      projectAliases:
-        口袋S: pocket
+# 小D v1 bundle patch — loader defaults; runtime overrides persist to $DSH_HOME/xiaod.config.json
+#
+# DSH 的 bundle patch 必须是顶层 YAML 数组（loader patch 方言）：每个条目要么是
+# `- insert: [rows]`，要么是带 `id` 的覆盖补丁。写成 `plugins:` 这种普通映射会被
+# loader 拒绝（overlay ... must be a top-level YAML array of loader patch entries）。
+- insert:
+    - id: xiaod
+      name: dsh-xiaod
+      config:
+        wakeWord: 小D
+        autoStart: false
+        speakReplies: true
+        requireConfirm: true
+        # voice: edge TTS by default, SAPI only as fallback; ASR via a local
+        # sherpa-onnx sidecar (http) or an external command — see README.
+        ttsProvider: edge
+        asrProvider: http
+        asrHttp:
+          url: ""
+        edgeTts:
+          command: edge-tts
+          voice: zh-CN-XiaoxiaoNeural
+        aliases:
+          记事本: notepad
+          微信: WeChat
+        projectAliases:
+          口袋S: pocket
