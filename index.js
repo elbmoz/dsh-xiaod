@@ -12,6 +12,7 @@ import { HotwordCorrector} from './lib/voice/hotwords.js'
 import { BargeInController} from './lib/voice/bargein.js'
 import { createAsrProvider} from './lib/voice/asr.js'
 import { createTtsProvider, StreamingSpeaker} from './lib/voice/tts.js'
+import { VoiceListener, isEchoOfSpoken} from './lib/voice/listener.js'
 import { PowerShellBridge} from './lib/desktop/bridge.js'
 import { DesktopActions} from './lib/desktop/actions.js'
 import { DesktopExecutor, actionsFacade} from './lib/desktop/executor.js'
@@ -21,17 +22,19 @@ import { SkillRuntime} from './lib/skills/runtime.js'
 
 export const name = 'xiaod'
 export const inject = ['tools', 'webServer', 'sessions', 'agents', 'systemPrompt']
-export const VERSION = '1.0.0'
+export const VERSION = '1.1.0'
 
 const SKILLS_DIR = fileURLToPath(new URL('./skills/', import.meta.url))
 
 export const DEFAULTS = {
 wakeWord: '小D',
-autoStart: false,
+autoStart: true,
 speakReplies: true,
 requireConfirm: true,
+bargeIn: true,
+conversationWindowMs: 120000,
 ttsProvider: 'edge',
-asrProvider: 'http',
+asrProvider: 'bridge',
 voiceName: '',
 codexDir: '',
 aliases: { '记事本': 'notepad', '微信': 'WeChat'},
@@ -78,7 +81,49 @@ const speaker = new StreamingSpeaker({ tts, onEvent: ev => push(ev)})
 const skills = await SkillRuntime.load(SKILLS_DIR)
 
 let preferredSessionId = null
-let voiceListening = false
+
+// v1.1: the real microphone path. The listener owns the SAPI bridge
+// `listen` process; its command events go through the same runCommand()
+// pipeline as typed /command input, wake events answer 「在」.
+const listener = new VoiceListener({
+wakeWord: settings.wakeWord,
+conversationWindowMs: settings.conversationWindowMs,
+logger: ctx.logger ?? null,
+onEvent: ev => {
+if (ev.type === 'wake') {
+push({ type: 'wake'})
+if (speaker.speaking) speaker.cancel()
+bargeIn.startListening()
+void say('在')
+return
+}
+if (ev.type === 'command') {
+// While we are speaking, first rule out our own echo, then barge in.
+if (speaker.speaking) {
+if (isEchoOfSpoken(ev.text, speaker.lastSpoken)) { push({ type: 'echo-ignored', text: ev.text}); return}
+if (typeof ev.confidence === 'number' && ev.confidence < 0.45) { push({ type: 'echo-ignored', text: ev.text, confidence: ev.confidence}); return}
+if (settings.bargeIn!== false) { speaker.cancel(); push({ type: 'barge-in', text: ev.text})}
+}
+push({ type: 'command', text: ev.text, raw: ev.raw, conversation: ev.conversation === true, via: 'voice'})
+void runCommand(ev.text)
+return
+}
+if (ev.type === 'conversation') {
+push({ type: 'conversation', active: ev.active === true})
+if (ev.active === false) { bargeIn.endConversation(); void say('好，有事再喊我')}
+return
+}
+if (ev.type === 'partial') { push({ type: 'partial', text: ev.text}); return}
+if (ev.type === 'transcript') { push({ type: 'transcript', text: ev.text}); return}
+if (ev.type === 'voice-state') { push({ type: 'voice-state', listening: ev.listening === true}); return}
+if (ev.type === 'voice-error' || ev.type === 'voice-exit') {
+push({ type: ev.type, message: ev.message})
+try { ctx.logger?.warn?.(new Error(`小D 语音：${ev.message}`))} catch { /* logger variants */}
+return
+}
+if (ev.type === 'speech-detected') push({ type: 'speech'})
+},
+})
 
 const projectIndex = async () => collectProjects({ sessions: ctx.sessions?? null, codexDir: settings.codexDir, aliases: settings.projectAliases, withGit: false})
 const skillCtx = {
@@ -139,6 +184,14 @@ const delivered = await deliverToAgent(r.text)
 return {...r, result: delivered}
 }
 
+/** handleCommand + voice-session tracking so L2 replies are spoken back. */
+async function runCommand(text, { confirm = false} = {}) {
+const r = await handleCommand(text, { confirm})
+const handle = pickAgent(); const s = handle?.agent?.session?? handle?.session
+if (s?.id && r.level === 'L2') voiceSessions.add(s.id)
+return r
+}
+
 // Streamed replies: speak sentence-by-sentence as assistant text arrives,
 // but only for turns that arrived by voice (tracked per session).
 const voiceSessions = new Set()
@@ -178,11 +231,12 @@ if (a.action === 'match') return { ok: true, matches: skills.match(a.text?? '')}
 if (a.action === 'run') return skills.run(a.id?? '', a.inputs?? {}, skillCtx, { confirm: a.confirm === true})
 return { ok: false, error: `unknown action ${a.action}`}
 }}),
-defineTool({ name: 'xiaod_voice', description: '语音状态/控制：status/start/stop。start 表示启用常驻监听意图（实际 ASR 引擎由 provider 配置决定）。', parameters: { action: { type: 'string', required: true}},
+defineTool({ name: 'xiaod_voice', description: '语音监听控制：start 启动 SAPI bridge 常驻监听，stop 停止，status 返回真实监听状态（是否在听、最近识别、通话窗口、错误）。', parameters: { action: { type: 'string', required: true}},
 execute: async a => {
-if (a.action === 'start') { voiceListening = true; bargeIn.startListening()}
-if (a.action === 'stop') { voiceListening = false; speaker.cancel(); bargeIn.endConversation()}
-return { listening: voiceListening, state: bargeIn.state, wakeWord: settings.wakeWord, asrProvider: asr.name, ttsProvider: tts.name}
+if (a.action === 'start') { listener.start(); bargeIn.startListening()}
+if (a.action === 'stop') { listener.stop(); speaker.cancel(); bargeIn.endConversation()}
+const st = listener.status()
+return { listening: st.listening, conversation: st.conversation, state: bargeIn.state, wakeWord: st.wakeWord, lastText: st.lastText, partial: st.partial, error: st.error, recognizer: st.recognizer, asrProvider: asr.name, ttsProvider: tts.name}
 }}),
 ]
 for (const t of tools) { try { ctx.tools?.register?.(t)} catch { /* host variants */}}
@@ -208,7 +262,10 @@ const url = new URL(req.url?? '/', 'http://127.0.0.1')
 const path = url.pathname.replace(/^\/xiaod\/api/, '') || '/'
 try {
 if (req.method === 'POST' && path === '/hello') return sendJson(res, 200, { ok: true, version: VERSION })
-      if (req.method === 'GET' && path === '/state') return sendJson(res, 200, { version: VERSION, voice: { listening: voiceListening, state: bargeIn.state, wakeWord: settings.wakeWord}, speaking: speaker.speaking, skills: skills.list(), seq})
+      if (req.method === 'GET' && path === '/state') return sendJson(res, 200, { version: VERSION, voice: {...listener.status(), state: bargeIn.state}, speaking: speaker.speaking, skills: skills.list(), seq})
+if (req.method === 'GET' && path === '/health') { const probe = await bridge.call('probe', {}, { timeoutMs: 15000}).catch(e => ({ ok: false, error: String(e?.message?? e)})); return sendJson(res, 200, { ok: probe?.ok === true, version: VERSION, voice: listener.status(), probe})}
+if (req.method === 'POST' && path === '/voice') { const body = await readBody(req); if (body.action === 'start') listener.start(); else if (body.action === 'stop') listener.stop(); return sendJson(res, 200, listener.status())}
+if (req.method === 'POST' && path === '/debug/transcript') { const body = await readBody(req); const text = String(body.text?? ''); if (!text.trim()) return sendJson(res, 400, { error: 'text 为空'}); listener.feedText(text, { confidence: body.confidence?? 1, grammar: body.grammar?? ''}); return sendJson(res, 200, { ok: true, voice: listener.status()})}
 if (req.method === 'GET' && path === '/events') { const after = Number(url.searchParams.get('after')?? 0); return sendJson(res, 200, { seq, events: events.filter(e => e.seq > after)})}
 if (req.method === 'GET' && path === '/skills') return sendJson(res, 200, { skills: skills.list()})
 if (req.method === 'GET' && path === '/projects') { const idx = await projectIndex(); return sendJson(res, 200, idx)}
@@ -217,8 +274,7 @@ if (req.method === 'POST' && path === '/command') {
 const body = await readBody(req); const text = String(body.text?? '').trim()
 if (!text) return sendJson(res, 400, { error: 'text 为空'})
 if (speaker.speaking) { const d = bargeIn.onUserSpeech(text, { confidence: body.confidence?? 1}); if (d.action === 'barge-in') speaker.cancel(); if (d.action === 'yield') return sendJson(res, 200, { ok: true, yielded: true})}
-const r = await handleCommand(text, { confirm: body.confirm === true})
-const handle = pickAgent(); const s = handle?.agent?.session?? handle?.session; if (s?.id && r.level === 'L2') voiceSessions.add(s.id)
+const r = await runCommand(text, { confirm: body.confirm === true})
 return sendJson(res, 200, { ok: true, route: { level: r.level, intent: r.intent, skill: r.skill?? null}, result: r.result?? null})
 }
 if (req.method === 'POST' && path === '/speak') {
@@ -233,6 +289,10 @@ return sendJson(res, 200, await skills.run(String(body.id?? ''), body.inputs?? {
 }
 if (req.method === 'POST' && path === '/config') {
 const body = await readBody(req); const saved = await store.patch(body); Object.assign(settings, saved)
+if (typeof saved.wakeWord === 'string' && saved.wakeWord) listener.wakeWord = saved.wakeWord
+if (Number.isFinite(saved.conversationWindowMs) && saved.conversationWindowMs > 0) listener.conversationWindowMs = saved.conversationWindowMs
+if (saved.autoStart === true && !listener.state.listening) listener.start()
+if (saved.autoStart === false) listener.stop()
 return sendJson(res, 200, { ok: true, config: saved})
 }
 if (req.method === 'POST' && path === '/active') { const body = await readBody(req); preferredSessionId = typeof body.sessionId === 'string' && body.sessionId? body.sessionId: null; return sendJson(res, 200, { ok: true, preferredSessionId})}
@@ -240,8 +300,13 @@ return sendJson(res, 404, { error: 'not found'})
 } catch (e) { return sendJson(res, 500, { error: String(e?.message?? e)})}
 }
 try { ctx.effect?.(() => ctx.webServer?.register?.({ kind: 'prefix', path: '/xiaod/api', handler: api}), 'xiaod: api')} catch { /* optional */}
+try { ctx.effect?.(() => () => listener.stop(), 'xiaod: listener')} catch { /* optional */}
 
-return { settings, speaker, bargeIn, skills, executor, actions, bridge, handleCommand, say, projectIndex, events, api}
+if (settings.autoStart) {
+try { listener.start(); bargeIn.startListening()} catch (e) { push({ type: 'voice-error', message: String(e?.message?? e)})}
+}
+
+return { settings, speaker, bargeIn, skills, executor, actions, bridge, listener, handleCommand, runCommand, say, projectIndex, events, api}
 }
 
 export function apply(ctx, config = {}) {

@@ -36,9 +36,15 @@
     return res.json().catch(() => ({}))
   }
   function render() {
-    const label = state.speaking ? '正在播报' : state.voice.state === 'listening' || state.voice.listening ? '正在聆听' : state.voice.state === 'thinking' ? '正在思考' : '待机'
-    $('xiaod-status').textContent = `小D · ${label}`
-    ball.style.background = state.speaking ? '#d97706' : state.voice.listening ? '#16a34a' : '#2f6fed'
+    const v = state.voice ?? {}
+    const err = typeof v.error === 'string' ? v.error : ''
+    const listening = v.listening === true
+    const label = err ? '监听异常' : state.speaking ? '正在播报' : v.conversation ? '通话中' : listening ? '正在聆听' : v.state === 'thinking' ? '正在思考' : '未监听'
+    const statusEl = $('xiaod-status')
+    statusEl.textContent = err ? `小D · ${label}：${err}` : `小D · ${label}${v.lastText ? ` · 最近识别：${v.lastText}` : ''}`
+    statusEl.style.color = err || !listening ? '#f87171' : ''
+    ball.style.background = err || !listening ? '#dc2626' : state.speaking ? '#d97706' : v.conversation ? '#16a34a' : '#2f6fed'
+    ball.title = err ? `小D 监听异常：${err}` : listening ? '小D 正在聆听' : '小D 未监听'
   }
   async function refresh() {
     try {
@@ -49,6 +55,8 @@
         seq = Math.max(seq, e.seq)
         if (e.type === 'partial') { bubble.style.display = e.text ? 'block' : 'none'; bubble.textContent = e.text ? `正在听：${e.text}` : '' }
         if (e.type === 'command') $('xiaod-last').textContent = `听到：${e.text}`
+        if (e.type === 'wake') { bubble.style.display = 'block'; bubble.textContent = '在' }
+        if (e.type === 'voice-error' || e.type === 'voice-exit') { bubble.style.display = 'block'; bubble.textContent = `监听异常：${e.message ?? ''}`; render() }
         if (e.type === 'speaking') { bubble.style.display = e.text ? 'block' : 'none'; bubble.textContent = e.on ? `正在说：${e.text}` : bubble.textContent }
       }
     } catch { /* host not up yet */ }

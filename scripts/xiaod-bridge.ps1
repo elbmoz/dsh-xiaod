@@ -56,6 +56,127 @@ function Do-Uia($req) {
   } catch { return [ordered]@{ ok = $false; error = $_.Exception.Message } }
 }
 
+function Get-RecognizerInfo {
+  $list = @()
+  try {
+    Add-Type -AssemblyName System.Speech
+    foreach ($r in [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers()) {
+      $list += [ordered]@{ name = $r.Name; culture = $r.Culture.Name; description = $r.Description }
+    }
+  } catch {}
+  return $list
+}
+
+function New-Recognizer {
+  # Prefer a zh-CN recognizer; fall back to any zh recognizer, then default.
+  Add-Type -AssemblyName System.Speech
+  $installed = [System.Speech.Recognition.SpeechRecognitionEngine]::InstalledRecognizers()
+  $pick = $installed | Where-Object { $_.Culture.Name -eq "zh-CN" } | Select-Object -First 1
+  if ($null -eq $pick) { $pick = $installed | Where-Object { $_.Culture.Name -like "zh*" } | Select-Object -First 1 }
+  if ($null -ne $pick) { return (New-Object System.Speech.Recognition.SpeechRecognitionEngine($pick)) }
+  return (New-Object System.Speech.Recognition.SpeechRecognitionEngine)
+}
+
+function Do-Probe {
+  $recognizers = Get-RecognizerInfo
+  $zh = $recognizers | Where-Object { $_.culture -like "zh*" } | Select-Object -First 1
+  $voices = @()
+  try {
+    $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
+    foreach ($v in $synth.GetInstalledVoices()) { $voices += $v.VoiceInfo.Name }
+    $synth.Dispose()
+  } catch {}
+  return [ordered]@{
+    ok = ($null -ne $zh -or $recognizers.Count -gt 0)
+    recognizer = if ($null -ne $zh) { $zh.name } else { "" }
+    recognizerCulture = if ($null -ne $zh) { $zh.culture } else { "" }
+    recognizers = $recognizers
+    hasRecognizer = ($recognizers.Count -gt 0)
+    hasZhRecognizer = ($null -ne $zh)
+    voices = $voices
+    hasVoice = ($voices.Count -gt 0)
+  }
+}
+
+function Do-Listen {
+  # Long-running wake/command listener. Emits one JSON object per line:
+  # ready / speech / hypothesis / result / error / tick.
+  try {
+    $engine = New-Recognizer
+    $recName = ""
+    $recCulture = ""
+    try { $recName = $engine.RecognizerInfo.Name; $recCulture = $engine.RecognizerInfo.Culture.Name } catch {}
+    $voiceName = ""
+    try {
+      $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
+      $voiceName = $synth.Voice.Name
+      $synth.Dispose()
+    } catch {}
+
+    $engine.SetInputToDefaultAudioDevice()
+
+    # Dedicated wake grammar: only the wake phrases, so a hit is unambiguous.
+    $choices = New-Object System.Speech.Recognition.Choices
+    foreach ($w in @("小D", "小弟", "小迪", "小地", "小第", "小滴", "你好小D")) { $choices.Add($w) }
+    $gb = New-Object System.Speech.Recognition.GrammarBuilder
+    $gb.Append($choices)
+    $gb.Culture = $engine.RecognizerInfo.Culture
+    $wakeGrammar = New-Object System.Speech.Recognition.Grammar($gb)
+    $wakeGrammar.Name = "xiaod-wake"
+    $wakeGrammar.Priority = 1
+    $engine.LoadGrammar($wakeGrammar)
+    $dictation = New-Object System.Speech.Recognition.DictationGrammar
+    $dictation.Name = "xiaod-dictation"
+    $engine.LoadGrammar($dictation)
+
+    Register-ObjectEvent -InputObject $engine -EventName SpeechDetected -SourceIdentifier xiaod-speech | Out-Null
+    Register-ObjectEvent -InputObject $engine -EventName SpeechHypothesisRecognized -SourceIdentifier xiaod-hypothesis | Out-Null
+    Register-ObjectEvent -InputObject $engine -EventName SpeechRecognized -SourceIdentifier xiaod-result | Out-Null
+    Register-ObjectEvent -InputObject $engine -EventName SpeechRecognitionRejected -SourceIdentifier xiaod-rejected | Out-Null
+
+    Emit ([ordered]@{ type = "ready"; recognizer = $recName; culture = $recCulture; voice = $voiceName })
+    [Console]::Out.Flush()
+    $engine.RecognizeAsync([System.Speech.Recognition.RecognizeMode]::Multiple)
+
+    while ($true) {
+      $ev = Wait-Event -Timeout 5
+      if ($null -eq $ev) {
+        Emit ([ordered]@{ type = "tick" })
+        [Console]::Out.Flush()
+        continue
+      }
+      try {
+        $result = $ev.SourceEventArgs.Result
+        switch ($ev.SourceIdentifier) {
+          "xiaod-speech" { Emit ([ordered]@{ type = "speech" }) }
+          "xiaod-hypothesis" {
+            if ($null -ne $result) { Emit ([ordered]@{ type = "hypothesis"; text = $result.Text; confidence = $result.Confidence }) }
+          }
+          "xiaod-result" {
+            if ($null -ne $result) {
+              $gname = ""
+              try { $gname = $result.Grammar.Name } catch {}
+              Emit ([ordered]@{ type = "result"; text = $result.Text; confidence = $result.Confidence; grammar = $gname })
+            }
+          }
+          "xiaod-rejected" {
+            if ($null -ne $result) { Emit ([ordered]@{ type = "hypothesis"; text = $result.Text; confidence = $result.Confidence; rejected = $true }) }
+          }
+        }
+        [Console]::Out.Flush()
+      } catch {
+        Emit ([ordered]@{ type = "error"; error = $_.Exception.Message })
+        [Console]::Out.Flush()
+      } finally {
+        Remove-Event -EventIdentifier $ev.EventIdentifier -ErrorAction SilentlyContinue
+      }
+    }
+  } catch {
+    Emit ([ordered]@{ type = "error"; error = $_.Exception.Message })
+    [Console]::Out.Flush()
+  }
+}
+
 function Do-Speak($text, $voice) {
   try {
     Add-Type -AssemblyName System.Speech
@@ -72,6 +193,7 @@ function Dispatch($req) {
     "open"    { return Do-Open ([string]$req.target) ([string]$req.args) }
     "uia"     { return Do-Uia $req }
     "speak"   { return Do-Speak ([string]$req.text) ([string]$req.voice) }
+    "probe"   { return Do-Probe }
     "speak-stop" { return [ordered]@{ ok = $true } }
     "screenshot" { return [ordered]@{ ok = $false; error = "screenshot backend not implemented in bridge v1" } }
     default   { return [ordered]@{ ok = $false; error = "unknown action: $($req.action)" } }
@@ -91,6 +213,9 @@ if ($Mode -eq "serve") {
     } catch { Emit ([ordered]@{ ok = $false; error = $_.Exception.Message }) }
     [Console]::Out.Flush()
   }
+} elseif ($Action -eq "listen") {
+  # Long-running: runs the event loop and streams JSON lines until killed.
+  Do-Listen
 } else {
   $req = [ordered]@{ action = $Action; target = $Target; args = $ArgsText; window = $Window; text = $Text; voice = $Voice; filter = "" }
   Emit (Dispatch $req)

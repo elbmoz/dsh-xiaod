@@ -6,7 +6,8 @@
 麦克风 / 浮球输入框
 │
 ┌───────────▼───────────┐
-│ lib/voice/ │ ASR provider (sherpa-onnx sidecar / command / http / fake)
+│ lib/voice/ │ VoiceListener 常驻监听（SAPI bridge listen，开箱默认）
+│ │ ASR provider (bridge 默认 / sherpa sidecar 可选增强 / fake)
 │ - HotwordCorrector │ 热词+同音纠错（WorkBuddy/口袋S/Codex…）
 │ - BargeInController │ 状态机 idle/listening/thinking/speaking
 └───────────┬───────────┘
@@ -59,8 +60,8 @@ barge-in（cancel + epoch 作废队列 + 取消当前轮）。
 
 ## Windows 真机验收清单（尚未执行，需在用户电脑上逐项过）
 
-- [] 唤醒：安静/有背景音环境各喊「小D」10 次，记录命中率与误唤醒次数
-- [] 流式识别：说一句长句，partial 气泡是否跟得上；WorkBuddy/口袋S 等热词是否纠正正确
+- [] v1.1 唤醒链路（开箱路径）：装好重启 DSH，不动任何配置，确认四件事——① 浮球不是红色、状态显示「正在聆听」（红色+错误文本说明监听没起来，看 `/xiaod/api/state` 的 `voice.error`）；② `GET /xiaod/api/health` 的 `probe.hasZhRecognizer=true`、`voice.listening=true`、`voice.recognizer` 非空；③ 安静/有背景音环境各喊「小D」10 次，记录命中率与误唤醒次数，命中时应念「在」且浮球进通话中状态；④ 无麦克风时 `POST /xiaod/api/debug/transcript {"text":"小弟"}` 应同样唤醒、再灌「打开记事本」应执行、灌「结束通话」应退出通话窗口
+- [] 流式识别：说一句长句，partial 气泡是否跟得上；WorkBuddy/口袋S 等热词是否纠正正确（sherpa sidecar 增强接入后复测流式 partial）
 - [] 首句播报延迟：从说完到听到第一句回复的耗时（目标 < 2s，含 agent 首 token）
 - [] 打断：播报中说一句正事，停声是否 < 500ms 且当前轮被取消；播报中说「嗯」，应只暂停不取消
 - [] 打开应用：记事本、微信、一个未在别名表里的应用各一次，executor 的 verify 与重试是否正常
