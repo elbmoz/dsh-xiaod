@@ -1,0 +1,27 @@
+# 小D：语音唤醒 + 桌面操作 + 任务状态
+#
+# 三个能力在同一行里挂载：
+#   voice   Windows SAPI 常驻监听（默认唤醒词「小D」）
+#   tools   给 agent 的桌宠操作与任务查询工具
+#   tasks   任务状态按需读取（Codex rollout / WorkBuddy 进程 / DSH 会话），
+#           不做后台轮询，没人问就不跑
+- insert:
+    - id: xiaod
+      name: dsh-xiaod
+      config:
+        wakeWord: 小D
+        autoStart: true
+        speakReplies: true
+        maxSpeakChars: 600
+        voiceName: Microsoft Huihui Desktop
+        bargeIn: true
+        conversationWindowMs: 120000
+        codexDir: ''
+        workbuddyDir: ''
+        aliases:
+          记事本: notepad
+          计算器: calc
+          资源管理器: explorer
+          浏览器: msedge
+          微信: WeChat
+          codex: codex

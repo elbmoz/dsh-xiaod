@@ -1,0 +1,19 @@
+# dependencies
+node_modules/
+package-lock.json
+
+# logs & temp
+*.log
+*.tmp
+*.bak
+npm-debug.log*
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# local scratch / backups
+.dsh-local/
+dsh-acl-recovery/
+*.local.json
