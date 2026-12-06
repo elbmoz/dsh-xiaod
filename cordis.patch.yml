@@ -1,4 +1,4 @@
-# 小D v1.1 bundle patch — defaults; runtime overrides persist to $DSH_HOME/xiaod.config.json
+# 小D bundle patch — defaults; runtime overrides persist to $DSH_HOME/xiaod.config.json
 #
 # 注意：DSH 的 bundle patch 必须是顶层 YAML 数组（loader patch 方言），
 # 写成 `plugins:` 普通映射会被 loader 拒绝：
@@ -15,8 +15,29 @@
         bargeIn: true
         conversationWindowMs: 120000
         # voice: out of the box, wake + listening run on the Windows SAPI
-        # bridge listener (asrProvider: bridge, autoStart on). A sherpa-onnx
-        # sidecar (http/command) is an optional enhancement, not a requirement.
+        # bridge listener (asrProvider: bridge, autoStart on).
+        # voiceEngine (v1.2):
+        #   auto   — SAPI starts immediately; in the background a Python
+        #            sidecar is prepared (venv + pip sherpa-onnx/sounddevice
+        #            + SenseVoice int8 model, ~164MB) and, once really
+        #            ready, the engine switches automatically. Setup
+        #            failures (e.g. no Python 3.10+) keep SAPI running and
+        #            are reported in /xiaod/api/state as voice.setup.
+        #   sherpa — sherpa sidecar only; prepare first if not ready.
+        #   sapi   — SAPI only, no downloads.
+        voiceEngine: auto
+        voiceSetup:
+          autoDownload: true
+          # downloadBase: mirror origin replacing https://github.com; "" = direct.
+          downloadBase: ""
+          # pipIndex: pip index for sherpa-onnx/sounddevice;
+          # "" = built-in default (Tsinghua mirror).
+          pipIndex: ""
+        # sherpaCommand / sherpaArgs: override the sidecar command
+        # (default: venv python running scripts/xiaod-asr.py;
+        # placeholders {python} {script} {vad} {model} {tokens}).
+        sherpaCommand: ""
+        sherpaArgs: []
         # TTS: edge by default, SAPI only as fallback.
         ttsProvider: edge
         asrProvider: bridge

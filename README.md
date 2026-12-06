@@ -16,7 +16,7 @@ dsh plugin --profile desktop add <本仓库路径或发布包>
 
 ## 用法
 
-1. 装好重启 DSH 即在听：`autoStart` 默认开，宿主启动就拉起 SAPI bridge 监听进程（`asrProvider: bridge`，开箱路径，不需要任何 sidecar）。喊「小D」听到「在」就是唤醒了，接下来 2 分钟通话窗口内不用再喊唤醒词；说「结束通话」退出。也可以点浮球在输入框打字下命令，或用 `POST /xiaod/api/debug/transcript` 无麦克风调试整条链路。
+1. 装好重启 DSH 即在听：`autoStart` 默认开，`voiceEngine: auto`（v1.2 默认）先拉起 SAPI bridge 监听保证立刻能唤醒，同时后台准备 sherpa 引擎（Python sidecar 方案：在 `$DSH_HOME/xiaod-voice/` 建 venv、pip 装 sherpa-onnx + sounddevice、下载 SenseVoice int8 模型 + silero_vad.onnx，共 163,646,737 字节，约 164MB），sidecar 真就绪（`voice.setup.sidecarReady=true`）后自动切换到 sherpa 引擎（浮球会提示「已切换到 Sherpa 识别」并显示引擎与进度）；准备失败（如本机没有 Python 3.10+，`voice.setup.pythonMissing=true`）不影响 SAPI 继续工作，原因在 `/xiaod/api/state` 的 `voice.setup` 里如实报告。喊「小D」听到「在」就是唤醒了，接下来 2 分钟通话窗口内不用再喊唤醒词；说「结束通话」退出。也可以点浮球在输入框打字下命令，或用 `POST /xiaod/api/debug/transcript` 无麦克风调试整条链路。
 2. 简单命令直达执行：「打开记事本」「停下」「结束通话」不绕 LLM。
 3. 结构化问题走 Skill：「谁发的消息」「WorkBuddy 正在进行哪些项目」「口袋S 项目怎么样了」。
 4. 开放问题才投给 DSH agent；回复分句流式朗读，屏幕看全文、耳朵听口播短句。
@@ -42,8 +42,13 @@ dsh plugin --profile desktop add <本仓库路径或发布包>
 | `ttsProvider` | `edge` | `edge`（Edge TTS，可配命令/音色）/ `sapi`（离线兜底）/ `fake`（测试） |
 | `edgeTts.command` | `edge-tts` | Edge TTS 命令（如 edge-tts CLI） |
 | `edgeTts.voice` | `zh-CN-XiaoxiaoNeural` | 音色 |
-| `asrProvider` | `bridge` | `bridge`（开箱：Windows SAPI bridge 常驻监听，唤醒语法+听写）/ `http`、 `command`（sherpa-onnx sidecar，可选增强）/ `fake` |
-| `asrHttp.url` | 空 | 可选增强：sherpa-onnx 流式识别服务地址（zipformer 流式 + SenseVoice 定稿）；留空不影响 bridge 唤醒 |
+| `voiceEngine` | `auto` | v1.2 语音引擎策略：`auto`（SAPI 先行、sherpa 后台下载就绪后自动切换）/ `sherpa`（只用 sherpa，没就绪先下载）/ `sapi`（v1.1 行为，只用 SAPI） |
+| `voiceSetup.autoDownload` | `true` | auto/sherpa 模式下是否允许后台准备 sherpa（建 venv、pip 安装、下载模型） |
+| `voiceSetup.pipIndex` | 清华镜像 | pip 索引（装 sherpa-onnx/sounddevice 用）；空 = 内置默认 `https://pypi.tuna.tsinghua.edu.cn/simple`，可改回 `https://pypi.org/simple` |
+| `voiceSetup.downloadBase` | 空 | 下载镜像源：替换 `https://github.com` 前缀（如 GitHub 镜像域名），空 = 直连 github.com |
+| `sherpaCommand` | 空 | sherpa sidecar 命令覆盖（默认：venv 的 python 跑插件自带 `scripts/xiaod-asr.py`）；一般不用改 |
+| `sherpaArgs` | 空 | sidecar 参数模板数组，支持 `{python}` `{script}` `{vad}` `{model}` `{tokens}` 占位符 |
+| `asrProvider` | `bridge` | 遗留兼容键（文件转写 provider 名）：`bridge` / `http` / `command` / `fake`；常驻监听引擎由 `voiceEngine` 决定 |
 | `aliases` | 见 patch | 应用别名，如 `记事本: notepad` |
 | `projectAliases` | `口袋S: pocket` | 项目别名 → 目录/标题关键词 |
 | `codexDir` | `~/.codex` | Codex 数据目录 |
@@ -58,7 +63,7 @@ dsh plugin --profile desktop add <本仓库路径或发布包>
 
 | | 旧版 | v1 |
 |---|---|---|
-| 听 | Windows SAPI 听写，非流式 | v1.1 起开箱即听：VoiceListener 常驻 SAPI bridge 监听（专用唤醒语法+听写+通话窗口）；SpeechProvider 抽象保留，sherpa-onnx 流式（sidecar）是可选增强 |
+| 听 | Windows SAPI 听写，非流式 | v1.1 开箱即听（SAPI bridge 常驻监听）；v1.2 起默认 auto：SAPI 先行 + sherpa-onnx Python sidecar（SenseVoice int8 + Silero VAD，段级识别）后台准备、就绪自动切换，SAPI 自动兜底；唤醒/通话状态逻辑抽到 ConversationCore，两引擎共用 |
 | 说 | SAPI 整段念、等 turn/end、600 字截断 | Edge TTS 分句流式队列；口播/屏幕双通道分离 |
 | 打断 | 置信度+文本相似度猜回声 | BargeInController 状态机：附和 yield、正事 cancel+epoch 作废 |
 | 命令 | 每句都投完整 agent | 路由三档：L0 直达、L1 Skill、L2 才投 agent |
@@ -69,7 +74,9 @@ dsh plugin --profile desktop add <本仓库路径或发布包>
 ## 已知限制（诚实标注）
 
 - v1.1 唤醒链路（SAPI bridge listen）已接通代码与单元测试，但真机识别率/延迟仍需在 Windows + DSH 上按 `docs/ARCHITECTURE.md` 清单验收；本仓库的自动化测试用注入的假进程喂行验证监听逻辑，不真 spawn PowerShell。
-- sherpa-onnx sidecar 是可选增强（流式 partial、SenseVoice 定稿），不是开箱唤醒的前提；Edge TTS 命令同样待真机验收。
+- v1.2 sherpa 链路（Python sidecar）：已核实的硬事实是**当前官方 Windows 预编译包（查过 v1.12.40 / v1.13.8 / v2.0.3 的 bin/ 列表）不包含任何麦克风可执行文件**，文档里的 `sherpa-onnx-vad-microphone.exe` 只能源码构建——所以早期「下载运行时 tar 等 mic exe」的方案永远不会就绪。现方案：插件自带 `scripts/xiaod-asr.py`（sherpa_onnx 的 Python 包 + sounddevice 采集：Silero VAD 切段 → SenseVoice int8 定稿），setup 在 `$DSH_HOME/xiaod-voice/` 建 venv 并 pip 安装（默认清华镜像），只下载模型（SenseVoice int8 包 163,002,883 字节 + silero_vad.onnx 643,854 字节）。**前置条件：Windows 上要有 Python 3.10+**；没有时 setup 如实失败（`pythonMissing=true`）、自动留在 SAPI 并在浮球/state 里写明原因。本机（Linux）已真验证 `--file` 模式全链路：对模型包自带 `test_wavs/zh.wav` 识别出「开放时间早上9点至下午5点。」（详见 ARCHITECTURE 验证记录）；麦克风模式与 Windows venv 创建属真机验证项。本机验证时还发现 sounddevice 在无 PortAudio 系统库的 Linux 上导入失败——脚本已把 sounddevice 改为麦克风分支内延迟导入，`--file`/`--help` 不受影响；Windows 上 pip 的 sounddevice 自带 PortAudio，不受此问题影响。
+- 真流式（token 级 partial）未做：SenseVoice 是离线模型，sidecar 是 VAD 段级识别，说完一段（约 600ms 静音）才出文字，没有逐字 partial；浮球的 partial 气泡在 sherpa 引擎下不会逐字跳。需要真流式可后续换 zipformer 流式模型 + 同一 sidecar 协议。
+- Edge TTS 命令待真机验收。
 - `scripts/xiaod-bridge.ps1` 是最小可用版：windows/open/speak 可用，uia 的 activate 可用，tree/click/set_text 等返回结构化占位结果，待真机补全 UIA 控件操作。
 - 截图感知是占位接口，未接真实截图后端。
 - 仅 Windows 有完整桌面能力；非 Windows 环境插件可加载、工具优雅返回不可用。

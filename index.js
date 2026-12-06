@@ -13,6 +13,8 @@ import { BargeInController} from './lib/voice/bargein.js'
 import { createAsrProvider} from './lib/voice/asr.js'
 import { createTtsProvider, StreamingSpeaker} from './lib/voice/tts.js'
 import { VoiceListener, isEchoOfSpoken} from './lib/voice/listener.js'
+import { VoiceSetup} from './lib/voice/setup.js'
+import { SherpaListener, buildSherpaCommand} from './lib/voice/sherpa.js'
 import { PowerShellBridge} from './lib/desktop/bridge.js'
 import { DesktopActions} from './lib/desktop/actions.js'
 import { DesktopExecutor, actionsFacade} from './lib/desktop/executor.js'
@@ -22,7 +24,7 @@ import { SkillRuntime} from './lib/skills/runtime.js'
 
 export const name = 'xiaod'
 export const inject = ['tools', 'webServer', 'sessions', 'agents', 'systemPrompt']
-export const VERSION = '1.1.0'
+export const VERSION = '1.2.0'
 
 const SKILLS_DIR = fileURLToPath(new URL('./skills/', import.meta.url))
 
@@ -35,6 +37,10 @@ bargeIn: true,
 conversationWindowMs: 120000,
 ttsProvider: 'edge',
 asrProvider: 'bridge',
+voiceEngine: 'auto',
+voiceSetup: { autoDownload: true, downloadBase: '', pipIndex: ''},
+sherpaCommand: '',
+sherpaArgs: null,
 voiceName: '',
 codexDir: '',
 aliases: { '记事本': 'notepad', '微信': 'WeChat'},
@@ -82,14 +88,33 @@ const skills = await SkillRuntime.load(SKILLS_DIR)
 
 let preferredSessionId = null
 
-// v1.1: the real microphone path. The listener owns the SAPI bridge
-// `listen` process; its command events go through the same runCommand()
-// pipeline as typed /command input, wake events answer 「在」.
-const listener = new VoiceListener({
-wakeWord: settings.wakeWord,
-conversationWindowMs: settings.conversationWindowMs,
-logger: ctx.logger ?? null,
-onEvent: ev => {
+// v1.2 voice engines. Two listeners share one event pipeline:
+// - sapiListener: Windows SAPI bridge listener (v1.1 path, zero install).
+// - sherpaListener: sherpa-onnx Python sidecar (scripts/xiaod-asr.py run
+//   by the venv python that VoiceSetup prepares; no prebuilt mic exe
+//   exists in the official Windows packages, hence the Python route).
+// voiceEngine: 'auto' (default) starts SAPI immediately so wake works out
+// of the box, prepares sherpa in the background, and switches when the
+// sidecar is really ready; setup failures (e.g. no Python 3.10+) keep
+// SAPI running and are reported in voice.setup with the reason;
+// 'sherpa' uses only sherpa; 'sapi' behaves exactly like v1.1.
+const voicePlatform = settings.voicePlatform ?? process.platform
+let setupSummary = { state: 'missing', error: '', progress: null, complete: false, sidecarReady: false, pythonMissing: false }
+let lastSetupProgressKey = ''
+const voiceSetup = new VoiceSetup({
+baseDir: join(dshHome, 'xiaod-voice'),
+downloadBase: settings.voiceSetup?.downloadBase ?? '',
+pipIndex: settings.voiceSetup?.pipIndex || undefined,
+asrScript: fileURLToPath(new URL('./scripts/xiaod-asr.py', import.meta.url)),
+onProgress: p => {
+setupSummary.state = 'downloading'
+setupSummary.progress = p
+const pct = p.total ? Math.floor((p.received / p.total) * 100) : 0
+const key = `${p.file}:${Math.floor(pct / 5)}`
+if (key !== lastSetupProgressKey) { lastSetupProgressKey = key; push({ type: 'setup-progress', state: 'downloading', ...p }) }
+},
+})
+const handleListenerEvent = ev => {
 if (ev.type === 'wake') {
 push({ type: 'wake'})
 if (speaker.speaking) speaker.cancel()
@@ -122,8 +147,98 @@ try { ctx.logger?.warn?.(new Error(`小D 语音：${ev.message}`))} catch { /* l
 return
 }
 if (ev.type === 'speech-detected') push({ type: 'speech'})
-},
+}
+
+const sapiListener = new VoiceListener({
+wakeWord: settings.wakeWord,
+conversationWindowMs: settings.conversationWindowMs,
+logger: ctx.logger ?? null,
+onEvent: handleListenerEvent,
 })
+const sherpaListener = new SherpaListener({
+paths: voiceSetup.paths(),
+sherpaCommand: settings.sherpaCommand ?? '',
+sherpaArgs: settings.sherpaArgs ?? null,
+wakeWord: settings.wakeWord,
+conversationWindowMs: settings.conversationWindowMs,
+logger: ctx.logger ?? null,
+onEvent: handleListenerEvent,
+})
+// Back-compat handle: most host code talks to "the listener"; the engine
+// manager below retargets it. Prefer activeListener() in new code.
+const listener = sapiListener
+void voiceSetup.check().then(c => {
+if (setupSummary.state !== 'downloading') setupSummary = { ...setupSummary, state: c.sidecarReady ? 'ready' : 'missing', complete: c.complete, sidecarReady: c.sidecarReady, pythonMissing: c.pythonMissing }
+}).catch(() => {})
+
+let activeEngine = 'sapi' // 'sapi' | 'sherpa' | 'none' — what is actually running
+let voiceDesired = false
+const activeListener = () => (activeEngine === 'sherpa' ? sherpaListener : sapiListener)
+const sherpaSidecarAvailable = check => check.sidecarReady === true || !!(settings.sherpaCommand)
+
+function switchToSherpa() {
+sapiListener.stop()
+sherpaListener.start()
+activeEngine = 'sherpa'
+push({ type: 'voice-engine', engine: 'sherpa' })
+}
+
+async function ensureSherpa({ thenSwitch }) {
+try {
+const r = await voiceSetup.ensure()
+const check = r.check ?? await voiceSetup.check()
+setupSummary = { state: r.state, error: r.error ?? '', progress: null, complete: check.complete, sidecarReady: check.sidecarReady, pythonMissing: r.pythonMissing === true || check.pythonMissing === true }
+push({ type: 'setup-progress', state: r.state, error: setupSummary.error, sidecarReady: check.sidecarReady, pythonMissing: setupSummary.pythonMissing })
+if (r.ok && sherpaSidecarAvailable(check)) { if (thenSwitch) switchToSherpa(); else { sherpaListener.start(); activeEngine = 'sherpa'; push({ type: 'voice-engine', engine: 'sherpa' }) } }
+else if (r.ok && thenSwitch) {
+// Runtime + models are in place but the microphone exe is not part of
+// the official prebuilt package; stay on SAPI and say so in state.
+push({ type: 'setup-progress', state: 'ready', sidecarReady: false, note: 'sherpa models ready but Python sidecar not ready; staying on SAPI' })
+}
+return r
+} catch (e) {
+setupSummary = { ...setupSummary, state: 'failed', error: String(e?.message ?? e) }
+push({ type: 'setup-progress', state: 'failed', error: setupSummary.error })
+return { ok: false, state: 'failed', error: setupSummary.error }
+}
+}
+
+async function startVoice() {
+voiceDesired = true
+try {
+const mode = settings.voiceEngine ?? 'auto'
+if (mode === 'sapi' || voicePlatform !== 'win32') {
+activeEngine = 'sapi'
+sapiListener.start()
+bargeIn.startListening()
+return activeListener().status()
+}
+const check = await voiceSetup.check()
+setupSummary = { ...setupSummary, state: check.sidecarReady ? 'ready' : 'missing', complete: check.complete, sidecarReady: check.sidecarReady, pythonMissing: check.pythonMissing }
+if (mode === 'sherpa') {
+if (check.complete && sherpaSidecarAvailable(check)) { sherpaListener.start(); activeEngine = 'sherpa'; push({ type: 'voice-engine', engine: 'sherpa' }) }
+else { activeEngine = 'none'; void ensureSherpa({ thenSwitch: false }) }
+return activeListener().status()
+}
+// auto: SAPI first so wake works immediately, sherpa takes over when ready.
+activeEngine = 'sapi'
+sapiListener.start()
+bargeIn.startListening()
+if (check.complete && sherpaSidecarAvailable(check)) switchToSherpa()
+else if (check.complete) push({ type: 'setup-progress', state: 'ready', sidecarReady: false, note: 'sherpa models ready but Python sidecar not ready; staying on SAPI' })
+else if (settings.voiceSetup?.autoDownload !== false) void ensureSherpa({ thenSwitch: true })
+else setupSummary.state = 'missing'
+} catch (e) {
+push({ type: 'voice-error', message: String(e?.message ?? e) })
+}
+return activeListener().status()
+}
+
+function stopVoice() {
+voiceDesired = false
+sapiListener.stop()
+sherpaListener.stop()
+}
 
 const projectIndex = async () => collectProjects({ sessions: ctx.sessions?? null, codexDir: settings.codexDir, aliases: settings.projectAliases, withGit: false})
 const skillCtx = {
@@ -231,12 +346,12 @@ if (a.action === 'match') return { ok: true, matches: skills.match(a.text?? '')}
 if (a.action === 'run') return skills.run(a.id?? '', a.inputs?? {}, skillCtx, { confirm: a.confirm === true})
 return { ok: false, error: `unknown action ${a.action}`}
 }}),
-defineTool({ name: 'xiaod_voice', description: '语音监听控制：start 启动 SAPI bridge 常驻监听，stop 停止，status 返回真实监听状态（是否在听、最近识别、通话窗口、错误）。', parameters: { action: { type: 'string', required: true}},
+defineTool({ name: 'xiaod_voice', description: '语音监听控制：start 按 voiceEngine 策略启动常驻监听（auto：SAPI 先行、sherpa 就绪后切换），stop 停止，status 返回真实引擎与监听状态（是否在听、最近识别、通话窗口、错误、sherpa 安装状态）。', parameters: { action: { type: 'string', required: true}},
 execute: async a => {
-if (a.action === 'start') { listener.start(); bargeIn.startListening()}
-if (a.action === 'stop') { listener.stop(); speaker.cancel(); bargeIn.endConversation()}
-const st = listener.status()
-return { listening: st.listening, conversation: st.conversation, state: bargeIn.state, wakeWord: st.wakeWord, lastText: st.lastText, partial: st.partial, error: st.error, recognizer: st.recognizer, asrProvider: asr.name, ttsProvider: tts.name}
+if (a.action === 'start') await startVoice()
+if (a.action === 'stop') { stopVoice(); speaker.cancel(); bargeIn.endConversation()}
+const st = activeListener().status()
+return { listening: st.listening, conversation: st.conversation, state: bargeIn.state, wakeWord: st.wakeWord, lastText: st.lastText, partial: st.partial, error: st.error, recognizer: st.recognizer, engine: activeEngine, setup: setupSummary, asrProvider: asr.name, ttsProvider: tts.name}
 }}),
 ]
 for (const t of tools) { try { ctx.tools?.register?.(t)} catch { /* host variants */}}
@@ -262,14 +377,14 @@ const url = new URL(req.url?? '/', 'http://127.0.0.1')
 const path = url.pathname.replace(/^\/xiaod\/api/, '') || '/'
 try {
 if (req.method === 'POST' && path === '/hello') return sendJson(res, 200, { ok: true, version: VERSION })
-      if (req.method === 'GET' && path === '/state') return sendJson(res, 200, { version: VERSION, voice: {...listener.status(), state: bargeIn.state}, speaking: speaker.speaking, skills: skills.list(), seq})
-if (req.method === 'GET' && path === '/health') { const probe = await bridge.call('probe', {}, { timeoutMs: 15000}).catch(e => ({ ok: false, error: String(e?.message?? e)})); return sendJson(res, 200, { ok: probe?.ok === true, version: VERSION, voice: listener.status(), probe})}
-if (req.method === 'POST' && path === '/voice') { const body = await readBody(req); if (body.action === 'start') listener.start(); else if (body.action === 'stop') listener.stop(); return sendJson(res, 200, listener.status())}
-if (req.method === 'POST' && path === '/debug/transcript') { const body = await readBody(req); const text = String(body.text?? ''); if (!text.trim()) return sendJson(res, 400, { error: 'text 为空'}); listener.feedText(text, { confidence: body.confidence?? 1, grammar: body.grammar?? ''}); return sendJson(res, 200, { ok: true, voice: listener.status()})}
+      if (req.method === 'GET' && path === '/state') return sendJson(res, 200, { version: VERSION, voice: {...activeListener().status(), state: bargeIn.state, engine: activeEngine, setup: setupSummary}, speaking: speaker.speaking, skills: skills.list(), seq})
+if (req.method === 'GET' && path === '/health') { const probe = await bridge.call('probe', {}, { timeoutMs: 15000}).catch(e => ({ ok: false, error: String(e?.message?? e)})); const sherpa = await voiceSetup.check().catch(() => null); return sendJson(res, 200, { ok: probe?.ok === true, version: VERSION, voice: activeListener().status(), engine: activeEngine, setup: setupSummary, sherpa, probe})}
+if (req.method === 'POST' && path === '/voice') { const body = await readBody(req); if (body.action === 'start') await startVoice(); else if (body.action === 'stop') stopVoice(); return sendJson(res, 200, activeListener().status())}
+if (req.method === 'POST' && path === '/debug/transcript') { const body = await readBody(req); const text = String(body.text?? ''); if (!text.trim()) return sendJson(res, 400, { error: 'text 为空'}); activeListener().feedText(text, { confidence: body.confidence?? 1, grammar: body.grammar?? ''}); return sendJson(res, 200, { ok: true, voice: activeListener().status()})}
 if (req.method === 'GET' && path === '/events') { const after = Number(url.searchParams.get('after')?? 0); return sendJson(res, 200, { seq, events: events.filter(e => e.seq > after)})}
 if (req.method === 'GET' && path === '/skills') return sendJson(res, 200, { skills: skills.list()})
 if (req.method === 'GET' && path === '/projects') { const idx = await projectIndex(); return sendJson(res, 200, idx)}
-if (req.method === 'GET' && path === '/config') return sendJson(res, 200, { config: { wakeWord: settings.wakeWord, speakReplies: settings.speakReplies, requireConfirm: settings.requireConfirm, ttsProvider: settings.ttsProvider, asrProvider: settings.asrProvider, projectAliases: settings.projectAliases}})
+if (req.method === 'GET' && path === '/config') return sendJson(res, 200, { config: { wakeWord: settings.wakeWord, speakReplies: settings.speakReplies, requireConfirm: settings.requireConfirm, ttsProvider: settings.ttsProvider, asrProvider: settings.asrProvider, voiceEngine: settings.voiceEngine, voiceSetup: settings.voiceSetup, sherpaCommand: settings.sherpaCommand, projectAliases: settings.projectAliases}})
 if (req.method === 'POST' && path === '/command') {
 const body = await readBody(req); const text = String(body.text?? '').trim()
 if (!text) return sendJson(res, 400, { error: 'text 为空'})
@@ -289,10 +404,12 @@ return sendJson(res, 200, await skills.run(String(body.id?? ''), body.inputs?? {
 }
 if (req.method === 'POST' && path === '/config') {
 const body = await readBody(req); const saved = await store.patch(body); Object.assign(settings, saved)
-if (typeof saved.wakeWord === 'string' && saved.wakeWord) listener.wakeWord = saved.wakeWord
-if (Number.isFinite(saved.conversationWindowMs) && saved.conversationWindowMs > 0) listener.conversationWindowMs = saved.conversationWindowMs
-if (saved.autoStart === true && !listener.state.listening) listener.start()
-if (saved.autoStart === false) listener.stop()
+if (typeof saved.wakeWord === 'string' && saved.wakeWord) { sapiListener.wakeWord = saved.wakeWord; sherpaListener.wakeWord = saved.wakeWord }
+if (Number.isFinite(saved.conversationWindowMs) && saved.conversationWindowMs > 0) { sapiListener.conversationWindowMs = saved.conversationWindowMs; sherpaListener.conversationWindowMs = saved.conversationWindowMs }
+if (typeof saved.sherpaCommand === 'string') sherpaListener.commandSpec = buildSherpaCommand(voiceSetup.paths(), { sherpaCommand: saved.sherpaCommand, sherpaArgs: settings.sherpaArgs ?? null })
+if (saved.voiceEngine) { stopVoice(); if (voiceDesired || settings.autoStart) await startVoice() }
+if (saved.autoStart === true && !activeListener().status().listening) await startVoice()
+if (saved.autoStart === false) stopVoice()
 return sendJson(res, 200, { ok: true, config: saved})
 }
 if (req.method === 'POST' && path === '/active') { const body = await readBody(req); preferredSessionId = typeof body.sessionId === 'string' && body.sessionId? body.sessionId: null; return sendJson(res, 200, { ok: true, preferredSessionId})}
@@ -300,13 +417,13 @@ return sendJson(res, 404, { error: 'not found'})
 } catch (e) { return sendJson(res, 500, { error: String(e?.message?? e)})}
 }
 try { ctx.effect?.(() => ctx.webServer?.register?.({ kind: 'prefix', path: '/xiaod/api', handler: api}), 'xiaod: api')} catch { /* optional */}
-try { ctx.effect?.(() => () => listener.stop(), 'xiaod: listener')} catch { /* optional */}
+try { ctx.effect?.(() => () => stopVoice(), 'xiaod: listener')} catch { /* optional */}
 
 if (settings.autoStart) {
-try { listener.start(); bargeIn.startListening()} catch (e) { push({ type: 'voice-error', message: String(e?.message?? e)})}
+void startVoice()
 }
 
-return { settings, speaker, bargeIn, skills, executor, actions, bridge, listener, handleCommand, runCommand, say, projectIndex, events, api}
+return { settings, speaker, bargeIn, skills, executor, actions, bridge, listener, sapiListener, sherpaListener, activeListener, voiceSetup, getEngine: () => activeEngine, getSetupSummary: () => setupSummary, startVoice, stopVoice, handleCommand, runCommand, say, projectIndex, events, api}
 }
 
 export function apply(ctx, config = {}) {
